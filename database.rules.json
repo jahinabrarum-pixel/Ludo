@@ -1,0 +1,56 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      "$roomCode": {
+        ".read": "auth != null && root.child('rooms').child($roomCode).child('members').child(auth.uid).val() === true",
+        "meta": {
+          ".write": false
+        },
+        "state": {
+          ".write": false
+        },
+        "members": {
+          ".write": false
+        },
+        "presence": {
+          "$uid": {
+            ".write": "auth != null && auth.uid == $uid && root.child('rooms').child($roomCode).child('members').child(auth.uid).val() === true",
+            ".validate": "!newData.exists() || (newData.hasChildren(['connected', 'lastSeenAt']) && newData.child('connected').isBoolean() && newData.child('lastSeenAt').isNumber())"
+          }
+        },
+        "typing": {
+          "$uid": {
+            ".write": "auth != null && auth.uid == $uid && root.child('rooms').child($roomCode).child('members').child(auth.uid).val() === true",
+            ".validate": "!newData.exists() || (newData.hasChildren(['displayName', 'isTyping', 'updatedAt']) && newData.child('displayName').isString() && newData.child('displayName').val().length >= 1 && newData.child('displayName').val().length <= 32 && newData.child('isTyping').isBoolean() && newData.child('updatedAt').isNumber())"
+          }
+        }
+      }
+    },
+    "chat": {
+      "$roomCode": {
+        ".read": "auth != null && root.child('rooms').child($roomCode).child('members').child(auth.uid).val() === true",
+        ".write": false
+      }
+    },
+    "publicRooms": {
+      ".read": "auth != null",
+      ".write": false
+    },
+    "queueStats": {
+      ".read": "auth != null",
+      ".write": false
+    },
+    "userRooms": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    },
+    "queues": {
+      ".read": false,
+      ".write": false
+    }
+  }
+}

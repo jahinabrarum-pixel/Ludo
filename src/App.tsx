@@ -43,6 +43,8 @@ import {
   fetchLeaderboardFromFirestore,
   fetchMatchHistoryFromFirestore,
   recordMatchResultToFirestore,
+  signInGuestAnonymously,
+  signInWithFirebaseCustomToken,
   signInWithGooglePopup,
   signOutFirebase,
   updateUserProfileAndPrefs,
@@ -100,18 +102,58 @@ function LudoVerseApp() {
     soundEngine.setMusicEnabled(preferences.musicEnabled);
   }, [preferences]);
 
-  // Auth + ID token refresh listener (Firebase Auth + restored Guest Session)
+  // Auth + ID token refresh listener (Google Firebase Auth, Anonymous/Custom-Token Guests, & Dev Preview Guests)
   useEffect(() => {
     const unsub = onIdTokenChanged(auth, async (fbUser) => {
       if (fbUser) {
         try {
           const isNewUid = loadedUidRef.current !== fbUser.uid;
           if (isNewUid) setAuthLoading(true);
-          const token = await fbUser.getIdToken();
+          const tokenResult = await fbUser.getIdTokenResult();
+          const token = tokenResult.token;
+          const isGuestUser = fbUser.isAnonymous || Boolean(tokenResult.claims.isGuest);
+
           if (!isNewUid) {
             setIdentity((prev) => (prev && prev.uid === fbUser.uid ? { ...prev, token } : prev));
             return;
           }
+
+          if (isGuestUser) {
+            let metaName = fbUser.displayName || (tokenResult.claims.displayName as string) || 'Challenger';
+            let metaAvatar: AvatarId = (tokenResult.claims.avatarId as AvatarId) || 'crown';
+            try {
+              const savedMeta = sessionStorage.getItem('ludoverse_guest_meta');
+              if (savedMeta) {
+                const parsed = JSON.parse(savedMeta) as { displayName?: string; avatarId?: AvatarId };
+                if (parsed.displayName) metaName = parsed.displayName;
+                if (parsed.avatarId) metaAvatar = parsed.avatarId;
+              }
+            } catch {
+              // ignore storage errors
+            }
+            loadedUidRef.current = fbUser.uid;
+            setIdentity({
+              uid: fbUser.uid,
+              displayName: metaName,
+              avatarId: metaAvatar,
+              email: null,
+              isGuest: true,
+              token,
+            });
+            setProfileStats({
+              uid: fbUser.uid,
+              displayName: metaName,
+              avatarId: metaAvatar,
+              wins: 0,
+              losses: 0,
+              matchesPlayed: 0,
+              captures: 0,
+              elo: 1200,
+            });
+            setAuthError(null);
+            return;
+          }
+
           const loaded = await ensureUserProfile(fbUser);
           loadedUidRef.current = fbUser.uid;
           setIdentity({
@@ -133,7 +175,7 @@ function LudoVerseApp() {
         }
       } else {
         loadedUidRef.current = null;
-        // Restore guest token from sessionStorage if present
+        // Restore local dev preview guest token from sessionStorage if present
         const savedGuest = sessionStorage.getItem('ludoverse_guest');
         if (savedGuest) {
           try {
@@ -326,7 +368,9 @@ function LudoVerseApp() {
   // Fetch public rooms when on dashboard/modes
   const refreshPublicRooms = useCallback(async () => {
     try {
-      const res = await fetch('/api/rooms');
+      const res = await fetch('/api/rooms', {
+        headers: identity?.token ? { Authorization: `Bearer ${identity.token}` } : undefined,
+      });
       if (res.ok) {
         const data = await res.json();
         setPublicRooms(data.rooms ?? []);
@@ -335,7 +379,7 @@ function LudoVerseApp() {
     } catch {
       // ignore transient network errors
     }
-  }, []);
+  }, [identity?.token]);
 
   useEffect(() => {
     if (identity && !mp.room && (navTab === 'dashboard' || navTab === 'modes')) {
@@ -353,11 +397,15 @@ function LudoVerseApp() {
       try {
         const [fbRows, srvRes] = await Promise.all([
           !identity.isGuest ? fetchLeaderboardFromFirestore().catch(() => []) : Promise.resolve([]),
-          fetch('/api/leaderboard').then((r) => (r.ok ? r.json() : { leaders: [] })).catch(() => ({ leaders: [] })),
+          fetch('/api/leaderboard', {
+            headers: identity.token ? { Authorization: `Bearer ${identity.token}` } : undefined,
+          })
+            .then((r) => (r.ok ? r.json() : { leaders: [] }))
+            .catch(() => ({ leaders: [] })),
         ]);
         const merged = new Map<string, PublicPlayerProfile>();
         for (const r of srvRes.leaders || []) {
-          merged.set(r.uid, { ...r, losses: 0, matchesPlayed: r.wins });
+          merged.set(r.uid, { ...r, losses: r.losses ?? 0, matchesPlayed: r.matchesPlayed ?? r.wins });
         }
         for (const r of fbRows) {
           merged.set(r.uid, r);
@@ -387,8 +435,9 @@ function LudoVerseApp() {
     setAuthError(null);
     setAuthLoading(true);
     try {
-      await signInWithGooglePopup();
       sessionStorage.removeItem('ludoverse_guest');
+      sessionStorage.removeItem('ludoverse_guest_meta');
+      await signInWithGooglePopup();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
       if (msg.includes('popup-closed-by-user')) {
@@ -411,6 +460,29 @@ function LudoVerseApp() {
     if (!res.ok) {
       throw new Error(data.error || 'Failed to create guest session.');
     }
+
+    sessionStorage.setItem('ludoverse_guest_meta', JSON.stringify({ displayName, avatarId }));
+
+    if (data.customToken) {
+      await signInWithFirebaseCustomToken(data.customToken, displayName);
+      return;
+    }
+
+    if (data.useAnonymousAuth) {
+      try {
+        await signInGuestAnonymously(displayName);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Anonymous sign-in failed.';
+        if (msg.includes('admin-restricted-operation') || msg.includes('operation-not-allowed')) {
+          throw new Error(
+            'Enable Anonymous sign-in in Firebase Console -> Authentication -> Sign-in method, or use Google Sign-In.'
+          );
+        }
+        throw err;
+      }
+      return;
+    }
+
     const guestSession: SessionIdentity = {
       uid: data.user.uid,
       displayName: data.user.displayName,
@@ -440,7 +512,8 @@ function LudoVerseApp() {
     }
     loadedUidRef.current = null;
     sessionStorage.removeItem('ludoverse_guest');
-    if (identity && !identity.isGuest) {
+    sessionStorage.removeItem('ludoverse_guest_meta');
+    if (auth.currentUser) {
       await signOutFirebase();
     }
     setIdentity(null);
@@ -457,8 +530,11 @@ function LudoVerseApp() {
     if (!identity.isGuest) {
       await updateUserProfileAndPrefs(identity.uid, { displayName, avatarId, preferences });
     } else {
-      const updated = { ...identity, displayName, avatarId };
-      sessionStorage.setItem('ludoverse_guest', JSON.stringify(updated));
+      sessionStorage.setItem('ludoverse_guest_meta', JSON.stringify({ displayName, avatarId }));
+      const saved = sessionStorage.getItem('ludoverse_guest');
+      if (saved) {
+        sessionStorage.setItem('ludoverse_guest', JSON.stringify({ ...identity, displayName, avatarId }));
+      }
     }
     setIdentity((prev) => (prev ? { ...prev, displayName, avatarId } : prev));
     setProfileStats((prev) => (prev ? { ...prev, displayName, avatarId } : prev));

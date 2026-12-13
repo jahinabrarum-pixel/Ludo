@@ -1,6 +1,16 @@
 import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, User } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInAnonymously,
+  signInWithCustomToken,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  User,
+} from 'firebase/auth';
+import { Database, getDatabase } from 'firebase/database';
 import {
   collection,
   doc,
@@ -17,12 +27,40 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { Functions, getFunctions } from 'firebase/functions';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
 import { AvatarId, MatchHistoryItem, PublicPlayerProfile, UserPreferences } from '../game/types';
+
+const env = import.meta.env;
+
+export const firebaseConfig = {
+  apiKey: env.VITE_FIREBASE_API_KEY || defaultFirebaseConfig.apiKey,
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || defaultFirebaseConfig.authDomain,
+  projectId: env.VITE_FIREBASE_PROJECT_ID || defaultFirebaseConfig.projectId,
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || defaultFirebaseConfig.storageBucket,
+  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || defaultFirebaseConfig.messagingSenderId,
+  appId: env.VITE_FIREBASE_APP_ID || defaultFirebaseConfig.appId,
+  firestoreDatabaseId:
+    env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || defaultFirebaseConfig.firestoreDatabaseId,
+  databaseURL:
+    env.VITE_FIREBASE_DATABASE_URL ||
+    (defaultFirebaseConfig as { databaseURL?: string }).databaseURL ||
+    '',
+  recaptchaSiteKey:
+    env.VITE_FIREBASE_RECAPTCHA_SITE_KEY || defaultFirebaseConfig.recaptchaSiteKey || '',
+};
+
+export const FUNCTIONS_REGION = env.VITE_FIREBASE_FUNCTIONS_REGION || 'us-central1';
+export const hasRealtimeDatabase = Boolean(firebaseConfig.databaseURL);
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const rtdb: Database | null = hasRealtimeDatabase ? getDatabase(app) : null;
+export const functions: Functions | null = hasRealtimeDatabase
+  ? getFunctions(app, FUNCTIONS_REGION)
+  : null;
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -115,6 +153,20 @@ function sanitizeAvatar(avatarId: AvatarId): AvatarId {
 
 export async function signInWithGooglePopup(): Promise<User> {
   const res = await signInWithPopup(auth, googleProvider);
+  return res.user;
+}
+
+export async function signInGuestAnonymously(displayName: string): Promise<User> {
+  const res = await signInAnonymously(auth);
+  await updateProfile(res.user, { displayName: sanitizeDisplayName(displayName) }).catch(() => {});
+  return res.user;
+}
+
+export async function signInWithFirebaseCustomToken(customToken: string, displayName?: string): Promise<User> {
+  const res = await signInWithCustomToken(auth, customToken);
+  if (displayName) {
+    await updateProfile(res.user, { displayName: sanitizeDisplayName(displayName) }).catch(() => {});
+  }
   return res.user;
 }
 

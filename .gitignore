@@ -1,8 +1,12 @@
 node_modules/
+functions/node_modules/
+functions/lib/
 build/
 dist/
 coverage/
+.vercel/
 .DS_Store
 *.log
 .env*
 !.env.example
+

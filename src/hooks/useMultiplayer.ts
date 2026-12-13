@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChatMessage, GameMode, GameState, AvatarId } from '../game/types';
+import { onDisconnect, onValue, ref, remove, serverTimestamp, set } from 'firebase/database';
+import { httpsCallable } from 'firebase/functions';
+import { AvatarId, ChatMessage, GameMode, GameState, PlayerSlot, TokenState } from '../game/types';
+import { functions, hasRealtimeDatabase, rtdb } from '../lib/firebase';
 
 export interface ActiveRoomPayload {
   roomCode: string;
@@ -24,6 +27,101 @@ interface UseMultiplayerParams {
   onChatReceived?: (msg: ChatMessage) => void;
 }
 
+interface RawRtdbRoom {
+  meta?: {
+    roomCode: string;
+    name: string;
+    mode: GameMode;
+    isPrivate: boolean;
+    hostUid: string;
+  };
+  state?: GameState;
+  presence?: Record<string, { connected: boolean; lastSeenAt: number }>;
+  typing?: Record<string, { displayName: string; isTyping: boolean; updatedAt: number }>;
+}
+
+const ACTION_TO_CALLABLE: Record<string, string> = {
+  'room:create': 'createRoom',
+  'room:join': 'joinRoom',
+  'room:ready': 'setReady',
+  'room:start': 'startMatch',
+  'room:fill_bots_start': 'fillBotsAndStart',
+  'room:leave': 'leaveRoom',
+  'game:roll': 'rollDice',
+  'game:move': 'moveToken',
+  'game:bot_turn': 'advanceBotTurn',
+  'game:timeout': 'enforceTurnTimeout',
+  'game:disconnect_forfeit': 'claimDisconnectForfeit',
+  'game:draw_vote': 'voteDraw',
+  'chat:send': 'sendChat',
+  'chat:react': 'reactToChat',
+  'matchmaking:join': 'joinMatchmaking',
+  'matchmaking:leave': 'leaveMatchmaking',
+  'profile:update': 'updateLobbyProfile',
+};
+
+function normalizeState(raw: GameState, presenceMap?: Record<string, { connected: boolean; lastSeenAt: number }>): GameState {
+  const players: PlayerSlot[] = Array.isArray(raw.players)
+    ? raw.players.map((p) => {
+        const tokens: TokenState[] = [0, 1, 2, 3].map((id) => {
+          const found = Array.isArray(p.tokens) ? p.tokens.find((t) => t && t.id === id) : undefined;
+          return {
+            id,
+            color: found?.color ?? p.color,
+            progress: typeof found?.progress === 'number' ? found.progress : -1,
+          };
+        });
+        const pres = presenceMap?.[p.uid];
+        return {
+          ...p,
+          connected: p.isBot ? true : pres ? Boolean(pres.connected) : Boolean(p.connected),
+          lastSeenAt: pres?.lastSeenAt ?? p.lastSeenAt,
+          tokens,
+          captures: typeof p.captures === 'number' ? p.captures : 0,
+          finishedCount: typeof p.finishedCount === 'number' ? p.finishedCount : 0,
+        };
+      })
+    : [];
+
+  return {
+    ...raw,
+    players,
+    diceValue: raw.diceValue ?? null,
+    consecutiveSixes: raw.consecutiveSixes ?? 0,
+    legalMoves: Array.isArray(raw.legalMoves) ? raw.legalMoves : [],
+    winnerColor: raw.winnerColor ?? null,
+    winnerUid: raw.winnerUid ?? null,
+    winnerName: raw.winnerName ?? null,
+    isDraw: Boolean(raw.isDraw),
+    drawVotes: Array.isArray(raw.drawVotes) ? raw.drawVotes : [],
+    startedAt: raw.startedAt ?? null,
+    endedAt: raw.endedAt ?? null,
+    lastEvent: raw.lastEvent ?? null,
+    eventLog: Array.isArray(raw.eventLog) ? raw.eventLog : [],
+  };
+}
+
+function normalizeChatList(raw: Record<string, ChatMessage> | ChatMessage[] | null | undefined): ChatMessage[] {
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : Object.values(raw);
+  return arr
+    .filter((m): m is ChatMessage => Boolean(m && typeof m === 'object' && m.id))
+    .map((m) => {
+      const reactions: Record<string, string[]> = {};
+      if (m.reactions && typeof m.reactions === 'object') {
+        for (const [emoji, val] of Object.entries(m.reactions)) {
+          if (Array.isArray(val)) {
+            reactions[emoji] = val.filter((v): v is string => typeof v === 'string');
+          } else if (val && typeof val === 'object') {
+            reactions[emoji] = Object.keys(val).filter((k) => Boolean((val as Record<string, unknown>)[k]));
+          }
+        }
+      }
+      return { ...m, reactions };
+    })
+    .sort((a, b) => a.timestamp - b.timestamp);
+}
+
 export function useMultiplayer({
   uid,
   token,
@@ -32,22 +130,12 @@ export function useMultiplayer({
   onSoundEvent,
   onChatReceived,
 }: UseMultiplayerParams) {
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const lastEventKeyRef = useRef<string>('');
-  const typingExpiryRef = useRef<Map<string, number>>(new Map());
-  const pendingQueueRef = useRef<Array<{ type: string; payload: Record<string, unknown> }>>([]);
-  const wsAuthedRef = useRef(false);
-
-  const tokenRef = useRef(token);
-  tokenRef.current = token;
-  const displayNameRef = useRef(displayName);
-  displayNameRef.current = displayName;
-  const avatarIdRef = useRef(avatarId);
-  avatarIdRef.current = avatarId;
+  const isFirebaseMode = hasRealtimeDatabase && Boolean(rtdb) && Boolean(functions);
+  const isDevBridgeMode = !isFirebaseMode && import.meta.env.DEV;
 
   const [wsConnected, setWsConnected] = useState(false);
   const [wsAuthed, setWsAuthed] = useState(false);
+  const [roomCode, setRoomCode] = useState<string | null>(null);
   const [room, setRoom] = useState<ActiveRoomPayload | null>(null);
   const [activeReconnectCode, setActiveReconnectCode] = useState<string | null>(null);
   const [queuedMode, setQueuedMode] = useState<GameMode | null>(null);
@@ -55,263 +143,467 @@ export function useMultiplayer({
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const displayNameRef = useRef(displayName);
+  displayNameRef.current = displayName;
+  const avatarIdRef = useRef(avatarId);
+  avatarIdRef.current = avatarId;
+  const roomRef = useRef<ActiveRoomPayload | null>(null);
+  roomRef.current = room;
+  const roomCodeRef = useRef<string | null>(null);
+  const updateRoomCode = useCallback((nextCode: string | null) => {
+    roomCodeRef.current = nextCode;
+    setRoomCode(nextCode);
+  }, []);
+
+  const lastEventKeyRef = useRef<string>('');
+  const seenChatIdsRef = useRef<Set<string>>(new Set());
+  const chatInitializedRef = useRef<string | null>(null);
+  const actionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const onSoundRef = useRef(onSoundEvent);
   onSoundRef.current = onSoundEvent;
   const onChatRef = useRef(onChatReceived);
   onChatRef.current = onChatReceived;
 
-  const send = useCallback((type: string, payload: Record<string, unknown> = {}) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN && wsAuthedRef.current) {
-      ws.send(JSON.stringify({ type, payload }));
-    } else if (type !== 'chat:typing' && type !== 'profile:update') {
-      pendingQueueRef.current.push({ type, payload });
-      if (pendingQueueRef.current.length > 10) {
-        pendingQueueRef.current.shift();
+  const processIncomingState = useCallback(
+    (nextPayload: ActiveRoomPayload, presenceMap?: Record<string, { connected: boolean; lastSeenAt: number }>) => {
+      const normalizedState = normalizeState(nextPayload.state, presenceMap);
+      const normalizedRoom: ActiveRoomPayload = {
+        ...nextPayload,
+        state: normalizedState,
+      };
+      setRoom(normalizedRoom);
+      setQueuedMode(null);
+
+      if (normalizedState.status !== 'finished') {
+        setActiveReconnectCode(normalizedRoom.roomCode);
+        sessionStorage.setItem('ludoverse_active_room', normalizedRoom.roomCode);
+      } else {
+        setActiveReconnectCode(null);
+        sessionStorage.removeItem('ludoverse_active_room');
+      }
+
+      const eventKey = `${normalizedRoom.roomCode}:${normalizedState.version}`;
+      if (eventKey !== lastEventKeyRef.current) {
+        lastEventKeyRef.current = eventKey;
+        if (normalizedState.lastEvent && onSoundRef.current) {
+          onSoundRef.current(normalizedState.lastEvent);
+        }
+      }
+    },
+    []
+  );
+
+  const processIncomingChat = useCallback((code: string, chatList: ChatMessage[]) => {
+    if (chatInitializedRef.current !== code) {
+      chatInitializedRef.current = code;
+      seenChatIdsRef.current = new Set(chatList.map((m) => m.id));
+    } else {
+      for (const msg of chatList) {
+        if (!seenChatIdsRef.current.has(msg.id)) {
+          seenChatIdsRef.current.add(msg.id);
+          if (onChatRef.current) onChatRef.current(msg);
+        }
       }
     }
+    setRoom((prev) => (prev && prev.roomCode === code ? { ...prev, chat: chatList } : prev));
   }, []);
 
+  const clearRoomLocal = useCallback(() => {
+    updateRoomCode(null);
+    setRoom(null);
+    lastEventKeyRef.current = '';
+    chatInitializedRef.current = null;
+    seenChatIdsRef.current.clear();
+    setTypingUsers([]);
+    sessionStorage.removeItem('ludoverse_active_room');
+  }, [updateRoomCode]);
+
+  const invokeAction = useCallback(
+    async (type: string, payload: Record<string, unknown> = {}) => {
+      if (!uid) return null;
+
+      if (type === 'chat:typing') {
+        const targetCode = String(payload.roomCode || roomCodeRef.current || '').toUpperCase();
+        if (!targetCode) return null;
+        const isTyping = Boolean(payload.isTyping);
+        if (isFirebaseMode && rtdb) {
+          const typingRef = ref(rtdb, `rooms/${targetCode}/typing/${uid}`);
+          if (isTyping) {
+            await set(typingRef, {
+              displayName: displayNameRef.current,
+              isTyping: true,
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          } else {
+            await remove(typingRef).catch(() => {});
+          }
+          return null;
+        }
+        if (isDevBridgeMode) {
+          await fetch('/api/_dev/rpc', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fn: 'setTyping',
+              uid,
+              displayName: displayNameRef.current,
+              avatarId: avatarIdRef.current,
+              payload: { roomCode: targetCode, isTyping },
+            }),
+          }).catch(() => {});
+          return null;
+        }
+      }
+
+      const fnName = ACTION_TO_CALLABLE[type];
+      if (!fnName) return null;
+
+      const reqData = {
+        ...payload,
+        displayName: displayNameRef.current,
+        avatarId: avatarIdRef.current,
+      };
+
+      if (isFirebaseMode && functions) {
+        const callable = httpsCallable<Record<string, unknown>, Record<string, unknown>>(functions, fnName);
+        const res = await callable(reqData);
+        return res.data;
+      }
+
+      if (isDevBridgeMode) {
+        const res = await fetch('/api/_dev/rpc', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}),
+          },
+          body: JSON.stringify({
+            fn: fnName,
+            uid,
+            displayName: displayNameRef.current,
+            avatarId: avatarIdRef.current,
+            payload: reqData,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Action failed.');
+        }
+        return data as Record<string, unknown>;
+      }
+
+      throw new Error(
+        'Firebase Realtime Database URL is not configured (VITE_FIREBASE_DATABASE_URL) for multiplayer.'
+      );
+    },
+    [uid, isFirebaseMode, isDevBridgeMode]
+  );
+
+  const send = useCallback(
+    (type: string, payload: Record<string, unknown> = {}) => {
+      if (type === 'chat:typing') {
+        void invokeAction(type, payload);
+        return;
+      }
+
+      actionQueueRef.current = actionQueueRef.current.then(async () => {
+        try {
+          if (type === 'matchmaking:join') {
+            setQueuedMode((payload.mode === '2p' ? '2p' : '4p') as GameMode);
+          } else if (type === 'matchmaking:leave') {
+            setQueuedMode(null);
+          }
+
+          const result = await invokeAction(type, payload);
+          if (!result) return;
+
+          if (type === 'room:create' || type === 'room:join') {
+            const joinedRoom = result as unknown as ActiveRoomPayload;
+            if (joinedRoom?.roomCode) {
+              updateRoomCode(joinedRoom.roomCode);
+              processIncomingState(joinedRoom);
+              processIncomingChat(joinedRoom.roomCode, normalizeChatList(joinedRoom.chat));
+            }
+          } else if (result.state && roomRef.current) {
+            processIncomingState({
+              ...roomRef.current,
+              state: result.state as GameState,
+            });
+          } else if (type === 'matchmaking:join') {
+            if (result.queues) {
+              setQueueCounts(result.queues as Record<GameMode, number>);
+            }
+            if (typeof result.matchedRoomCode === 'string' && result.matchedRoomCode) {
+              setQueuedMode(null);
+              const joined = await invokeAction('room:join', { roomCode: result.matchedRoomCode });
+              if (joined && (joined as unknown as ActiveRoomPayload).roomCode) {
+                const payloadRoom = joined as unknown as ActiveRoomPayload;
+                updateRoomCode(payloadRoom.roomCode);
+                processIncomingState(payloadRoom);
+                processIncomingChat(payloadRoom.roomCode, normalizeChatList(payloadRoom.chat));
+              }
+            }
+          } else if (type === 'matchmaking:leave') {
+            setQueuedMode(null);
+            if (result.queues) {
+              setQueueCounts(result.queues as Record<GameMode, number>);
+            }
+          } else if (type === 'room:leave') {
+            clearRoomLocal();
+          }
+        } catch (err) {
+          if (type === 'matchmaking:join') setQueuedMode(null);
+          const msg = err instanceof Error ? err.message : 'Action could not be completed.';
+          setErrorMsg(msg);
+        }
+      });
+    },
+    [invokeAction, processIncomingState, processIncomingChat, clearRoomLocal, updateRoomCode]
+  );
+
+  // 1. Production Firebase RTDB subscriptions (connection status, userRooms, queueStats)
   useEffect(() => {
-    if (!uid || !tokenRef.current) {
-      wsAuthedRef.current = false;
-      setWsAuthed(false);
+    if (!uid) {
       setWsConnected(false);
-      pendingQueueRef.current = [];
+      setWsAuthed(false);
+      clearRoomLocal();
+      setActiveReconnectCode(null);
       return;
     }
 
-    let unmounted = false;
-    let attempt = 0;
+    if (!isFirebaseMode && !isDevBridgeMode) {
+      setWsConnected(false);
+      setWsAuthed(false);
+      setErrorMsg(
+        'Multiplayer requires Firebase Realtime Database URL (VITE_FIREBASE_DATABASE_URL) and deployed Cloud Functions.'
+      );
+      return;
+    }
 
-    const clearAllTyping = () => {
-      for (const timerId of typingExpiryRef.current.values()) {
-        window.clearTimeout(timerId);
-      }
-      typingExpiryRef.current.clear();
-      setTypingUsers([]);
-    };
+    if (isFirebaseMode && rtdb) {
+      setWsAuthed(true);
+      const unsubConn = onValue(ref(rtdb, '.info/connected'), (snap) => {
+        setWsConnected(Boolean(snap.val()));
+      });
 
-    const connect = () => {
-      if (unmounted) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      wsRef.current = ws;
+      const unsubUserRoom = onValue(ref(rtdb, `userRooms/${uid}`), (snap) => {
+        const val = snap.val() as { roomCode?: string; status?: string } | null;
+        if (val?.roomCode && val.status !== 'finished') {
+          setActiveReconnectCode(val.roomCode);
+          const savedRoom = sessionStorage.getItem('ludoverse_active_room');
+          if (savedRoom === val.roomCode && !roomCodeRef.current) {
+            updateRoomCode(val.roomCode);
+          }
+        } else {
+          setActiveReconnectCode(null);
+        }
+      });
 
-      ws.onopen = () => {
-        attempt = 0;
-        setWsConnected(true);
-        ws.send(
-          JSON.stringify({
-            type: 'auth',
-            payload: {
-              token: tokenRef.current,
-              displayName: displayNameRef.current,
-              avatarId: avatarIdRef.current,
-            },
-          })
-        );
+      const unsubQueues = onValue(ref(rtdb, 'queueStats'), (snap) => {
+        const val = snap.val() as Record<GameMode, number> | null;
+        if (val) {
+          setQueueCounts({ '2p': Number(val['2p'] ?? 0), '4p': Number(val['4p'] ?? 0) });
+        }
+      });
+
+      return () => {
+        unsubConn();
+        unsubUserRoom();
+        unsubQueues();
       };
+    }
 
-      ws.onmessage = (event) => {
+    // Local Dev Bridge SSE subscription when running locally without RTDB configured
+    if (isDevBridgeMode) {
+      let closed = false;
+      setWsConnected(true);
+      setWsAuthed(true);
+
+      const syncDevSnapshot = async () => {
+        if (closed) return;
+        const requestedRoomCode = roomCodeRef.current;
         try {
-          const msg = JSON.parse(event.data);
-          switch (msg.type) {
-            case 'auth:ok': {
-              wsAuthedRef.current = true;
-              setWsAuthed(true);
-              const activeCode = msg.payload?.activeRoomCode ?? null;
-              setActiveReconnectCode(activeCode);
+          const qs = new URLSearchParams({ uid });
+          if (requestedRoomCode) qs.set('roomCode', requestedRoomCode);
+          const res = await fetch(`/api/_dev/state?${qs.toString()}`);
+          if (!res.ok || closed) return;
+          const data = (await res.json()) as {
+            activeReconnectCode: string | null;
+            queues: Record<GameMode, number>;
+            room: ActiveRoomPayload | null;
+            typing: TypingUser[];
+          };
 
-              // Flush any queued user actions clicked before auth:ok completed
-              if (pendingQueueRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
-                const queued = [...pendingQueueRef.current];
-                pendingQueueRef.current = [];
-                for (const item of queued) {
-                  ws.send(JSON.stringify(item));
-                }
-              } else {
-                // Auto-rejoin if session had an active room
-                const savedRoom = sessionStorage.getItem('ludoverse_active_room');
-                if (activeCode && savedRoom === activeCode) {
-                  ws.send(JSON.stringify({ type: 'room:join', payload: { roomCode: activeCode } }));
-                }
-              }
-              break;
-            }
-            case 'auth:error':
-              wsAuthedRef.current = false;
-              setWsAuthed(false);
-              setErrorMsg(msg.payload?.error || 'Authentication failed.');
-              break;
-            case 'room:state': {
-              const nextRoom = msg.payload as ActiveRoomPayload;
-              setRoom(nextRoom);
-              setQueuedMode(null);
-              setActiveReconnectCode(
-                nextRoom.state.status !== 'finished' ? nextRoom.roomCode : null
-              );
-              if (nextRoom.state.status !== 'finished') {
-                sessionStorage.setItem('ludoverse_active_room', nextRoom.roomCode);
-              } else {
-                sessionStorage.removeItem('ludoverse_active_room');
-              }
+          // Ignore stale responses if the user switched rooms while the fetch was in flight
+          if (requestedRoomCode !== roomCodeRef.current) {
+            return;
+          }
 
-              const eventKey = `${nextRoom.roomCode}:${nextRoom.state.version}`;
-              if (eventKey !== lastEventKeyRef.current) {
-                lastEventKeyRef.current = eventKey;
-                if (nextRoom.state.lastEvent && onSoundRef.current) {
-                  onSoundRef.current(nextRoom.state.lastEvent);
-                }
-              }
-              break;
-            }
-            case 'room:chat': {
-              const chatMsg = msg.payload as ChatMessage;
-              // Clear typing indicator for the user who just sent a message
-              const tTimer = typingExpiryRef.current.get(chatMsg.senderUid);
-              if (tTimer) {
-                window.clearTimeout(tTimer);
-                typingExpiryRef.current.delete(chatMsg.senderUid);
-                setTypingUsers((prev) => prev.filter((u) => u.uid !== chatMsg.senderUid));
-              }
-              setRoom((prev) => {
-                if (!prev || prev.roomCode !== chatMsg.roomCode) return prev;
-                if (prev.chat.some((c) => c.id === chatMsg.id)) return prev;
-                return { ...prev, chat: [...prev.chat, chatMsg] };
-              });
-              if (onChatRef.current) onChatRef.current(chatMsg);
-              break;
-            }
-            case 'room:chat_update': {
-              const updated = msg.payload as ChatMessage;
-              setRoom((prev) => {
-                if (!prev || prev.roomCode !== updated.roomCode) return prev;
-                return {
-                  ...prev,
-                  chat: prev.chat.map((c) => (c.id === updated.id ? updated : c)),
-                };
-              });
-              break;
-            }
-            case 'room:typing': {
-              const { uid: typerUid, displayName: typerName, isTyping } = msg.payload as {
-                uid: string;
-                displayName: string;
-                isTyping: boolean;
-              };
-              const existingTimer = typingExpiryRef.current.get(typerUid);
-              if (existingTimer) {
-                window.clearTimeout(existingTimer);
-                typingExpiryRef.current.delete(typerUid);
-              }
-              if (isTyping) {
-                const expiryId = window.setTimeout(() => {
-                  typingExpiryRef.current.delete(typerUid);
-                  setTypingUsers((prev) => prev.filter((u) => u.uid !== typerUid));
-                }, 3500);
-                typingExpiryRef.current.set(typerUid, expiryId);
-              }
-              setTypingUsers((prev) => {
-                const filtered = prev.filter((u) => u.uid !== typerUid);
-                return isTyping ? [...filtered, { uid: typerUid, displayName: typerName }] : filtered;
-              });
-              break;
-            }
-            case 'room:closed': {
-              setRoom(null);
-              setActiveReconnectCode(null);
-              lastEventKeyRef.current = '';
-              clearAllTyping();
-              sessionStorage.removeItem('ludoverse_active_room');
-              break;
-            }
-            case 'matchmaking:queued': {
-              setQueuedMode(msg.payload?.mode ?? null);
-              if (msg.payload?.queues) setQueueCounts(msg.payload.queues);
-              break;
-            }
-            case 'matchmaking:counts': {
-              if (msg.payload?.queues) setQueueCounts(msg.payload.queues);
-              break;
-            }
-            case 'matchmaking:cancelled': {
-              setQueuedMode(null);
-              break;
-            }
-            case 'matchmaking:found': {
-              setQueuedMode(null);
-              break;
-            }
-            case 'room:error': {
-              setErrorMsg(msg.payload?.error || 'Action could not be completed.');
-              break;
-            }
-            default:
-              break;
+          setQueueCounts(data.queues);
+          setActiveReconnectCode(data.activeReconnectCode);
+
+          const saved = sessionStorage.getItem('ludoverse_active_room');
+          if (!requestedRoomCode && data.activeReconnectCode && saved === data.activeReconnectCode) {
+            updateRoomCode(data.activeReconnectCode);
+          }
+
+          if (data.room) {
+            processIncomingState(data.room);
+            processIncomingChat(data.room.roomCode, data.room.chat);
+            setTypingUsers(data.typing.filter((t) => t.uid !== uid));
+          } else if (requestedRoomCode && requestedRoomCode === roomCodeRef.current) {
+            clearRoomLocal();
           }
         } catch {
-          // ignore malformed messages
+          // ignore transient poll error
         }
       };
 
-      ws.onclose = () => {
-        wsAuthedRef.current = false;
-        setWsConnected(false);
-        setWsAuthed(false);
-        clearAllTyping();
-        if (!unmounted) {
-          const delay = Math.min(8000, 1000 * Math.pow(1.6, attempt));
-          attempt += 1;
-          reconnectTimerRef.current = window.setTimeout(connect, delay);
-        }
+      void syncDevSnapshot();
+      const es = new EventSource(`/api/_dev/events?uid=${encodeURIComponent(uid)}`);
+      es.onmessage = () => {
+        void syncDevSnapshot();
       };
-    };
+      const pollId = window.setInterval(() => void syncDevSnapshot(), 2500);
 
-    connect();
+      return () => {
+        closed = true;
+        es.close();
+        window.clearInterval(pollId);
+      };
+    }
+  }, [uid, isFirebaseMode, isDevBridgeMode, processIncomingState, processIncomingChat, clearRoomLocal, updateRoomCode]);
+
+  // 2. Firebase RTDB Active Room + Chat + Presence + Typing subscriptions
+  useEffect(() => {
+    if (!isFirebaseMode || !rtdb || !uid || !roomCode) return;
+
+    const roomPathRef = ref(rtdb, `rooms/${roomCode}`);
+    const chatPathRef = ref(rtdb, `chat/${roomCode}`);
+    const myPresenceRef = ref(rtdb, `rooms/${roomCode}/presence/${uid}`);
+    const connectedRef = ref(rtdb, '.info/connected');
+
+    const unsubRoom = onValue(roomPathRef, (snap) => {
+      if (!snap.exists()) {
+        clearRoomLocal();
+        return;
+      }
+      const raw = snap.val() as RawRtdbRoom;
+      if (!raw?.meta || !raw?.state) return;
+
+      const currentChat = roomRef.current?.roomCode === roomCode ? roomRef.current.chat : [];
+      processIncomingState(
+        {
+          roomCode: raw.meta.roomCode,
+          name: raw.meta.name,
+          isPrivate: raw.meta.isPrivate,
+          hostUid: raw.meta.hostUid,
+          state: raw.state,
+          chat: currentChat,
+        },
+        raw.presence
+      );
+
+      const now = Date.now();
+      const nextTyping: TypingUser[] = [];
+      if (raw.typing) {
+        for (const [typerUid, entry] of Object.entries(raw.typing)) {
+          if (typerUid !== uid && entry?.isTyping && now - Number(entry.updatedAt ?? 0) < 4000) {
+            nextTyping.push({ uid: typerUid, displayName: entry.displayName || 'Player' });
+          }
+        }
+      }
+      setTypingUsers(nextTyping);
+    });
+
+    const unsubChat = onValue(chatPathRef, (snap) => {
+      const chatList = normalizeChatList(snap.val() as Record<string, ChatMessage> | null);
+      processIncomingChat(roomCode, chatList);
+    });
+
+    const unsubPresence = onValue(connectedRef, (snap) => {
+      if (snap.val() === true) {
+        void onDisconnect(myPresenceRef)
+          .set({ connected: false, lastSeenAt: serverTimestamp() })
+          .catch(() => {});
+        void set(myPresenceRef, { connected: true, lastSeenAt: serverTimestamp() }).catch(() => {});
+      }
+    });
 
     return () => {
-      unmounted = true;
-      wsAuthedRef.current = false;
-      clearAllTyping();
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      unsubRoom();
+      unsubChat();
+      unsubPresence();
     };
-  }, [uid]);
+  }, [isFirebaseMode, uid, roomCode, processIncomingState, processIncomingChat, clearRoomLocal]);
 
-  // Refresh server token smoothly without reconnecting WebSocket
+  // 3. Keep lobby profile synced when user updates name/avatar
   useEffect(() => {
-    const ws = wsRef.current;
-    if (token && ws && ws.readyState === WebSocket.OPEN && wsAuthedRef.current) {
-      ws.send(
-        JSON.stringify({
-          type: 'auth:refresh',
-          payload: { token, displayName, avatarId },
-        })
-      );
+    if (wsAuthed && roomCode && room?.state.status === 'lobby') {
+      void invokeAction('profile:update', { roomCode }).catch(() => {});
     }
-  }, [token, displayName, avatarId]);
+  }, [wsAuthed, roomCode, room?.state.status, displayName, avatarId, invokeAction]);
 
-  // Keep server profile synced when display name / avatar updates
+  // 4. Authoritative Server-Validated Bot Turns, Turn Timeouts, and Disconnect Grace Claims
   useEffect(() => {
-    if (wsAuthed) {
-      send('profile:update', { displayName, avatarId });
-    }
-  }, [wsAuthed, displayName, avatarId, send]);
+    const state = room?.state;
+    if (!state || state.status !== 'playing' || !uid) return;
 
-  const clearRoomLocal = useCallback(() => {
-    setRoom(null);
-    lastEventKeyRef.current = '';
-    for (const timerId of typingExpiryRef.current.values()) {
-      window.clearTimeout(timerId);
+    const active = state.players[state.activePlayerIndex];
+    const timers: number[] = [];
+
+    // Trigger server-authoritative bot turn (Cloud Function validates active.isBot & version atomically)
+    if (active?.isBot) {
+      const botTimer = window.setTimeout(() => {
+        void invokeAction('game:bot_turn', {
+          roomCode: state.roomCode,
+          expectedVersion: state.version,
+        }).catch(() => {});
+      }, 650);
+      timers.push(botTimer);
     }
-    typingExpiryRef.current.clear();
-    setTypingUsers([]);
-    sessionStorage.removeItem('ludoverse_active_room');
-  }, []);
+
+    // Trigger server-authoritative turn timeout if deadline expires
+    const msUntilDeadline = Math.max(250, state.turnDeadlineAt - Date.now() + 350);
+    const deadlineTimer = window.setTimeout(() => {
+      void invokeAction('game:timeout', {
+        roomCode: state.roomCode,
+        expectedVersion: state.version,
+      }).catch(() => {});
+    }, msUntilDeadline);
+    timers.push(deadlineTimer);
+
+    // Trigger disconnect forfeit grace enforcement after 45s offline
+    for (const p of state.players) {
+      if (!p.isBot && !p.connected && p.uid !== uid) {
+        const remainingGrace = Math.max(500, p.lastSeenAt + 45_500 - Date.now());
+        const dcTimer = window.setTimeout(() => {
+          void invokeAction('game:disconnect_forfeit', {
+            roomCode: state.roomCode,
+            targetUid: p.uid,
+          }).catch(() => {});
+        }, remainingGrace);
+        timers.push(dcTimer);
+      }
+    }
+
+    return () => {
+      for (const id of timers) window.clearTimeout(id);
+    };
+  }, [
+    uid,
+    room?.state.roomCode,
+    room?.state.status,
+    room?.state.version,
+    room?.state.activePlayerIndex,
+    room?.state.phase,
+    room?.state.turnDeadlineAt,
+    invokeAction,
+  ]);
+
+  const clearError = useCallback(() => setErrorMsg(null), []);
 
   return {
     wsConnected,
@@ -322,7 +614,7 @@ export function useMultiplayer({
     queueCounts,
     typingUsers,
     errorMsg,
-    clearError: () => setErrorMsg(null),
+    clearError,
     clearRoomLocal,
     send,
   };

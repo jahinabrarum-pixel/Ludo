@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private authenticated player account containing PII and personal preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Private user email address",
+          "maxLength": 256
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Player display name",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "avatarId": {
+          "type": "string",
+          "description": "Selected luxury crest avatar identifier",
+          "enum": ["crown", "falcon", "lion", "griffin", "lotus", "compass"]
+        },
+        "soundEnabled": {
+          "type": "boolean"
+        },
+        "musicEnabled": {
+          "type": "boolean"
+        },
+        "animationSpeed": {
+          "type": "string",
+          "enum": ["normal", "fast"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "avatarId", "soundEnabled", "musicEnabled", "animationSpeed", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Publicly readable player statistics and leaderboard profile without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "avatarId": {
+          "type": "string",
+          "enum": ["crown", "falcon", "lion", "griffin", "lotus", "compass"]
+        },
+        "wins": {
+          "type": "number"
+        },
+        "losses": {
+          "type": "number"
+        },
+        "matchesPlayed": {
+          "type": "number"
+        },
+        "captures": {
+          "type": "number"
+        },
+        "elo": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "avatarId", "wins", "losses", "matchesPlayed", "captures", "elo", "updatedAt"]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Completed Ludo match record visible to participants.",
+      "type": "object",
+      "properties": {
+        "matchId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["2p", "4p"]
+        },
+        "winnerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "winnerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "participantUids": {
+          "type": "array"
+        },
+        "playerSummaries": {
+          "type": "array"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "totalTurns": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["matchId", "ownerUid", "roomCode", "mode", "winnerUid", "winnerName", "participantUids", "playerSummaries", "durationSec", "totalTurns", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private account and settings for each authenticated user (PII isolated)."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public non-PII player stats and leaderboard ranking."
+    },
+    "/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Historical match records scoped strictly to match participants."
+    }
+  }
+}

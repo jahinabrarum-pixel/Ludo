@@ -1,0 +1,6 @@
+{
+  "name": "LudoVerse",
+  "description": "Luxury real-time multiplayer Ludo platform with server-authoritative gameplay, private rooms, public matchmaking, live chat, and Firebase player profiles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

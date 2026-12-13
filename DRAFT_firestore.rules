@@ -1,0 +1,190 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'abrarjahin702@gmail.com'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidAvatar(avatarId) {
+      return avatarId is string && avatarId in ['crown', 'falcon', 'lion', 'griffin', 'lotus', 'compass'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+        'uid', 'email', 'displayName', 'avatarId',
+        'soundEnabled', 'musicEnabled', 'animationSpeed',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'email', 'displayName', 'avatarId',
+        'soundEnabled', 'musicEnabled', 'animationSpeed',
+        'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == request.auth.uid &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 256 &&
+      data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 32 &&
+      isValidAvatar(data.avatarId) &&
+      data.soundEnabled is bool &&
+      data.musicEnabled is bool &&
+      data.animationSpeed is string && data.animationSpeed in ['normal', 'fast'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'avatarId',
+        'wins', 'losses', 'matchesPlayed', 'captures', 'elo', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'displayName', 'avatarId',
+        'wins', 'losses', 'matchesPlayed', 'captures', 'elo', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == request.auth.uid &&
+      data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 32 &&
+      isValidAvatar(data.avatarId) &&
+      data.wins is int && data.wins >= 0 && data.wins <= 1000000 &&
+      data.losses is int && data.losses >= 0 && data.losses <= 1000000 &&
+      data.matchesPlayed is int && data.matchesPlayed >= 0 && data.matchesPlayed <= 2000000 &&
+      data.captures is int && data.captures >= 0 && data.captures <= 5000000 &&
+      data.elo is int && data.elo >= 100 && data.elo <= 5000 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data) {
+      return data.keys().hasAll([
+        'matchId', 'ownerUid', 'roomCode', 'mode',
+        'winnerUid', 'winnerName', 'participantUids',
+        'playerSummaries', 'durationSec', 'totalTurns', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'matchId', 'ownerUid', 'roomCode', 'mode',
+        'winnerUid', 'winnerName', 'participantUids',
+        'playerSummaries', 'durationSec', 'totalTurns', 'createdAt'
+      ]) &&
+      isValidId(data.matchId) &&
+      isValidId(data.ownerUid) &&
+      data.ownerUid == request.auth.uid &&
+      data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 16 &&
+      data.roomCode.matches('^[A-Z0-9]+$') &&
+      data.mode is string && data.mode in ['2p', '4p'] &&
+      data.winnerUid is string && data.winnerUid.size() >= 1 && data.winnerUid.size() <= 128 &&
+      data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32 &&
+      data.participantUids is list &&
+      data.participantUids.size() >= 1 && data.participantUids.size() <= 4 &&
+      data.participantUids[0] is string &&
+      request.auth.uid in data.participantUids &&
+      data.playerSummaries is list &&
+      data.playerSummaries.size() >= 2 && data.playerSummaries.size() <= 4 &&
+      data.playerSummaries[0] is map &&
+      data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400 &&
+      data.totalTurns is int && data.totalTurns >= 0 && data.totalTurns <= 5000 &&
+      data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'avatarId', 'soundEnabled', 'musicEnabled', 'animationSpeed', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.elo >= 100;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidPublicProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'avatarId', 'wins', 'losses', 'matchesPlayed', 'captures', 'elo', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /matches/{matchId} {
+      allow get: if isSignedIn() && isValidId(matchId) && (request.auth.uid in existing().participantUids || isAdmin());
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
+
+      allow create: if isVerifiedUser()
+        && isValidId(matchId)
+        && isValidMatchRecord(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(matchId);
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+  }
+}

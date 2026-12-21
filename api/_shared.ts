@@ -141,7 +141,7 @@ export function verifyDevGuestToken(token: string): { uid: string; displayName: 
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [, encoded, sig] = parts;
-  const expected = crypto.createHmac('sha256', LOCAL_SECRET).update(encoded).digest('base64url');
+  const expected = crypto.createHmac('sha256', getLocalSecret()).update(encoded).digest('base64url');
   if (sig.length !== expected.length) return null;
   if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {

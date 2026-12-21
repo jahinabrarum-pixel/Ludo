@@ -119,11 +119,20 @@ export function sendJson(res: ServerResponse, statusCode: number, data: unknown)
   res.end(JSON.stringify(data));
 }
 
-const LOCAL_SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('ludoverse-dev-session').digest('hex');
+function getLocalSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured) return configured;
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SESSION_SECRET must be configured in production before using guest-session signing.');
+  }
+
+  return crypto.createHash('sha256').update('ludoverse-dev-session').digest('hex');
+}
 
 export function signDevGuestToken(payload: { uid: string; displayName: string; avatarId: string }): string {
   const encoded = Buffer.from(JSON.stringify({ ...payload, isGuest: true })).toString('base64url');
-  const sig = crypto.createHmac('sha256', LOCAL_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', getLocalSecret()).update(encoded).digest('base64url');
   return `guest.${encoded}.${sig}`;
 }
 
